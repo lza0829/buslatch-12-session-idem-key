@@ -1,8 +1,11 @@
 """板级总线占用租约与驱动会话主链。"""
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from datetime import datetime, timezone
+
+from app.modules import 会话幂等键
 
 
 class 闩异常(Exception):
@@ -72,12 +75,17 @@ CREATE TABLE IF NOT EXISTS 冲突账 (
 );
 """
     )
+    # 同票幂等臂：开会话与幂等证据同库，证据为非空键部分唯一索引。
+    会话幂等键.初始化(c)
 
 
 def 演示复位(c) -> dict:
     初始化(c)
     for t in ("冲突账", "会话廊", "租约簿", "外设册", "总线台", "板卡册"):
         c.execute(f"DELETE FROM {t}")
+    # 清表后干净重建幂等证据：先去旧态再建证，保证复位即同票臂在岗。
+    c.execute(f"DROP INDEX IF EXISTS {会话幂等键.幂等索引}")
+    会话幂等键.初始化(c)
     ts = 现在()
     c.execute("INSERT INTO 板卡册(板号,名,入册时) VALUES(?,?,?)", ("板甲", "主控板甲", ts))
     c.execute("INSERT INTO 板卡册(板号,名,入册时) VALUES(?,?,?)", ("板乙", "扩展板乙", ts))
@@ -120,55 +128,92 @@ def 总览(c) -> dict:
 
 
 def 开会话(c, 外设号: str, 幂等键: str = "") -> dict:
+    幂等键 = 幂等键 or ""
     p = c.execute("SELECT * FROM 外设册 WHERE 外设号=?", (外设号,)).fetchone()
     if not p:
         raise 闩异常("外设不存在")
+    # 快速失败：无证据且带键时不必排队拿写锁。权威检查在写锁内再做一次。
     if 幂等键:
-        old = c.execute(
-            "SELECT * FROM 会话廊 WHERE 幂等键=? AND 态='开'", (幂等键,)
-        ).fetchone()
-        if old:
-            return dict(old)
-    bus = c.execute("SELECT * FROM 总线台 WHERE 总线键=?", (p["总线键"],)).fetchone()
-    if not bus:
-        raise 闩异常("总线不存在")
-    if bus["冻结"] == "是":
-        raise 闩异常("总线已冻结")
-    if bus["占用态"] == "占用" and bus["持有租约"]:
-        会话号 = 新号("会话")
-        冲突号 = 新号("冲突")
-        ts = 现在()
-        c.execute(
-            "INSERT INTO 会话廊(会话号,外设号,总线键,租约号,态,幂等键,开时,关时) VALUES(?,?,?,?,?,?,?,?)",
-            (会话号, 外设号, p["总线键"], "", "关", 幂等键 or "", "", ts),
-        )
-        c.execute(
-            "INSERT INTO 冲突账(冲突号,总线键,败方会话,胜出租约,错码,记时) VALUES(?,?,?,?,?,?)",
-            (冲突号, p["总线键"], 会话号, bus["持有租约"], "总线已占用", ts),
-        )
-        c.commit()
-        raise 闩异常("总线已占用")
+        会话幂等键.验证据(c)
+    # 同键重开回原会话：幂等重开故事线与双主争线胜出无关。空键不查、非万能。
+    old = 会话幂等键.取旧开会话(c, 幂等键)
+    if old is not None:
+        return dict(old)
     ts = 现在()
-    会话号 = 新号("会话")
-    租约号 = 新号("租约")
-    c.execute(
-        "INSERT INTO 租约簿(租约号,总线键,持有会话,世代,态,开时,释时) VALUES(?,?,?,?,?,?,?)",
-        (租约号, p["总线键"], 会话号, 1, "有效", ts, ""),
-    )
-    c.execute(
-        "INSERT INTO 会话廊(会话号,外设号,总线键,租约号,态,幂等键,开时,关时) VALUES(?,?,?,?,?,?,?,?)",
-        (会话号, 外设号, p["总线键"], 租约号, "开", 幂等键 or "", ts, ""),
-    )
-    c.execute(
-        "UPDATE 总线台 SET 占用态=?, 持有租约=?, 更新时=? WHERE 总线键=?",
-        ("占用", 租约号, ts, p["总线键"]),
-    )
-    c.commit()
+    # 双开并发须失败闭：立即写锁串行化，配合部分唯一索引做最终闸门。
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        # 权威证据闸门：持写锁期间任何连接都无法抹证，闭合检查与写入间的竞态。
+        if 幂等键:
+            会话幂等键.验证据(c)
+        bus = c.execute(
+            "SELECT * FROM 总线台 WHERE 总线键=?", (p["总线键"],)
+        ).fetchone()
+        if not bus:
+            raise 闩异常("总线不存在")
+        if bus["冻结"] == "是":
+            raise 闩异常("总线已冻结")
+        if bus["占用态"] == "占用" and bus["持有租约"]:
+            会话号 = 新号("会话")
+            冲突号 = 新号("冲突")
+            # 败方空手：态='关'、无租约；带非空键仍受部分唯一索引约束。
+            c.execute(
+                "INSERT INTO 会话廊(会话号,外设号,总线键,租约号,态,幂等键,开时,关时) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (会话号, 外设号, p["总线键"], "", "关", 幂等键, "", ts),
+            )
+            c.execute(
+                "INSERT INTO 冲突账(冲突号,总线键,败方会话,胜出租约,错码,记时) "
+                "VALUES(?,?,?,?,?,?)",
+                (冲突号, p["总线键"], 会话号, bus["持有租约"], "总线已占用", ts),
+            )
+            会话幂等键.提交同票(c)
+            raise 闩异常("总线已占用")
+        会话号 = 新号("会话")
+        租约号 = 新号("租约")
+        # 开会话与幂等证据同笔：租约、会话（含幂等键）、总线占用同事务提交。
+        c.execute(
+            "INSERT INTO 租约簿(租约号,总线键,持有会话,世代,态,开时,释时) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (租约号, p["总线键"], 会话号, 1, "有效", ts, ""),
+        )
+        c.execute(
+            "INSERT INTO 会话廊(会话号,外设号,总线键,租约号,态,幂等键,开时,关时) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (会话号, 外设号, p["总线键"], 租约号, "开", 幂等键, ts, ""),
+        )
+        c.execute(
+            "UPDATE 总线台 SET 占用态=?, 持有租约=?, 更新时=? WHERE 总线键=?",
+            ("占用", 租约号, ts, p["总线键"]),
+        )
+        会话幂等键.提交同票(c)
+    except 闩异常:
+        c.rollback()
+        raise
+    except 会话幂等键.幂等异常:
+        # 提交同票已回滚；保持失败闭向上抛错码。
+        raise
+    except sqlite3.IntegrityError as e:
+        # 唯一索引在语句期即拦下双开败方：回滚并翻译成幂等双开错码。
+        c.rollback()
+        raise 会话幂等键.幂等异常(
+            会话幂等键.错码_幂等双开,
+            f"幂等双开：同一幂等键已有有效开会话（{e}）",
+            幂等键,
+        ) from e
+    except sqlite3.OperationalError as e:
+        # 争锁失败闭：不留半截，统一 409。
+        c.rollback()
+        raise 闩异常(f"并发争锁失败闭：{e}") from e
+    except Exception:
+        c.rollback()
+        raise
     return {
         "会话号": 会话号,
         "租约号": 租约号,
         "总线键": p["总线键"],
         "态": "开",
+        "幂等键": 幂等键,
     }
 
 
@@ -243,10 +288,14 @@ def 核证(c) -> dict:
         bus = c.execute("SELECT * FROM 总线台 WHERE 总线键=?", (t["总线键"],)).fetchone()
         if not bus or bus["占用态"] != "占用" or bus["持有租约"] != t["租约号"]:
             问题.append(f"有效租约{t['租约号']}未反映在总线占用")
+    # 幂等面：同一非空幂等键至多一枚有效开会话；证据须在。
+    幂等面 = 会话幂等键.幂等核证(c)
+    问题.extend(幂等面["问题"])
     return {
         "核对位": len(问题) == 0,
         "问题": 问题,
         "占用总线数": len(占用),
         "开会话数": len(开),
         "有效租约数": len(租),
+        "幂等面": 幂等面,
     }

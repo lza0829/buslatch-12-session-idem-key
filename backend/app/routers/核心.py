@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.db import 连接
-from app.modules import 总线外设闩
+from app.modules import 总线外设闩, 会话幂等键
 
 api = APIRouter()
 
@@ -91,6 +91,9 @@ def 开会话(body: 开会话入):
     c = 连接()
     try:
         return 总线外设闩.开会话(c, body.外设号, body.幂等键)
+    except 会话幂等键.幂等异常 as e:
+        # 幂等双开错码同屏：409 且体带错码，便于冲突账/核证面对照。
+        raise HTTPException(409, detail={"错码": e.错码, "消息": e.消息, "幂等键": e.幂等键}) from e
     except 总线外设闩.闩异常 as e:
         raise HTTPException(409, str(e)) from e
     finally:
@@ -137,5 +140,42 @@ def 总线验():
     c = 连接()
     try:
         return 总线外设闩.核证(c)
+    finally:
+        c.close()
+
+
+@api.get("/幂等湾/核证")
+def 幂等核证(幂等键: str = ""):
+    """幂等湾专属：按幂等键交回有效开会话数、租约数、证据有无、核对位。"""
+    c = 连接()
+    try:
+        return 会话幂等键.幂等核证(c, 幂等键)
+    finally:
+        c.close()
+
+
+@api.post("/幂等湾/演示/抹证")
+def 幂等演示抹证():
+    """负例夹具：抹掉幂等唯一索引，随后再开须整拒（缺口幂等收口）。"""
+    c = 连接()
+    try:
+        c.execute(f"DROP INDEX IF EXISTS {会话幂等键.幂等索引}")
+        c.commit()
+        return 会话幂等键.幂等核证(c)
+    finally:
+        c.close()
+
+
+@api.post("/幂等湾/演示/复证")
+def 幂等演示复证():
+    """复证：严格重建幂等证据；脏数据未清时显式失败，不静默掩盖红态。"""
+    c = 连接()
+    try:
+        会话幂等键.复证(c)
+        c.commit()
+        return 会话幂等键.幂等核证(c)
+    except 会话幂等键.幂等异常 as e:
+        c.rollback()
+        raise HTTPException(409, detail={"错码": e.错码, "消息": e.消息}) from e
     finally:
         c.close()

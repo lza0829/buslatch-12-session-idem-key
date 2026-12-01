@@ -18,6 +18,13 @@ export default function 总线验() {
             <div className="格项"><b>{v.开会话数}</b><span>开会话数</span></div>
             <div className="格项"><b>{v.有效租约数}</b><span>有效租约数</span></div>
           </div>
+          {v.幂等面 && (
+            <div className="格" style={{ marginTop: "0.6rem" }}>
+              <div className="格项"><b>{v.幂等面.幂等证据 ? "在" : "缺"}</b><span>幂等证据</span></div>
+              <div className="格项"><b>{v.幂等面.幂等键数}</b><span>在键幂等键数</span></div>
+              <div className="格项"><b>{v.幂等面.错码.双开}</b><span>幂等双开错码</span></div>
+            </div>
+          )}
           {!!v.问题?.length && <pre className="码">{v.问题.join("\n")}</pre>}
         </>
       )}
